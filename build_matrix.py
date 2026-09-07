@@ -189,6 +189,9 @@ def _cell_text(value: Any) -> str:
     return str(value).strip()
 
 
+RATE_DECIMAL_PLACES = 2
+
+
 def _rate_value(value: Any) -> float:
     if pd.isna(value):
         return 0.0
@@ -196,7 +199,7 @@ def _rate_value(value: Any) -> float:
     if not text or text.lower() == "on request":
         return 0.0
     try:
-        return float(str(value).replace(",", "."))
+        return round(float(str(value).replace(",", ".")), RATE_DECIMAL_PLACES)
     except (TypeError, ValueError):
         return 0.0
 
@@ -838,6 +841,59 @@ def filter_cost_blocks_with_data(
     ]
 
 
+def is_collapsible_weight_bracket(spec: CostColumnSpec) -> bool:
+    return spec.bracket_label.startswith("<=")
+
+
+def spec_has_any_nonzero_cost(
+    matrix_rows: list[MatrixRow],
+    block: CostBlock,
+    spec: CostColumnSpec,
+) -> bool:
+    for row in matrix_rows:
+        value = row.costs.get(cost_key(block, spec))
+        if _has_cost(value):
+            return True
+    return False
+
+
+def collapse_zero_bracket_columns(
+    block: CostBlock,
+    matrix_rows: list[MatrixRow],
+) -> CostBlock:
+    """Keep only the last <= bracket in each consecutive all-zero run."""
+    if is_return_cost_block(block):
+        return block
+
+    collapsed: list[CostColumnSpec] = []
+    zero_run: list[CostColumnSpec] = []
+
+    def flush_zero_run() -> None:
+        if zero_run:
+            collapsed.append(zero_run[-1])
+            zero_run.clear()
+
+    for spec in block.columns:
+        if not is_collapsible_weight_bracket(spec):
+            flush_zero_run()
+            collapsed.append(spec)
+            continue
+
+        if spec_has_any_nonzero_cost(matrix_rows, block, spec):
+            flush_zero_run()
+            collapsed.append(spec)
+        else:
+            zero_run.append(spec)
+
+    flush_zero_run()
+    return CostBlock(
+        title=block.title,
+        apply_if=block.apply_if,
+        rate_by=block.rate_by,
+        columns=collapsed,
+    )
+
+
 def _cell_is_empty(value: Any) -> bool:
     return value is None or value == ""
 
@@ -1168,7 +1224,10 @@ def write_matrix_workbook(
     workbook = Workbook()
     rates_worksheet = workbook.active
     rates_worksheet.title = "Rates"
-    active_cost_blocks = filter_cost_blocks_with_data(matrix_rows, cost_blocks)
+    active_cost_blocks = [
+        collapse_zero_bracket_columns(block, matrix_rows)
+        for block in filter_cost_blocks_with_data(matrix_rows, cost_blocks)
+    ]
     write_rates_sheet(rates_worksheet, matrix_rows, active_cost_blocks)
 
     accessorial_worksheet = workbook.create_sheet("Accessorial costs")
