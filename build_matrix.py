@@ -319,14 +319,36 @@ def rate_kind_for_unit(rate_unit: str) -> str:
     return "default"
 
 
+def bracket_has_rate_kind_value(
+    df: pd.DataFrame,
+    *,
+    weight_bracket_label: str,
+    source_columns: list[str],
+) -> bool:
+    for source_column in source_columns:
+        if _has_cost(
+            lookup_weight_bracket_value(
+                df,
+                weight_bracket_label=weight_bracket_label,
+                source_column=source_column,
+            )
+        ):
+            return True
+    return False
+
+
 def build_combined_weight_bracket_specs(
     bracket_labels: list[str],
     rate_kinds: set[str],
+    *,
+    df: pd.DataFrame | None = None,
+    rate_columns_list: list[DestinationRateColumn] | None = None,
 ) -> list[CostColumnSpec]:
     """Build one weight-bracket ladder.
 
-    When both fixed and per-100 rates exist, use Flat on the first and last
-    brackets and p/100 units on the middle brackets — not two parallel ladders.
+    When both fixed and per-100 rates exist, pick Flat or p/100 per bracket
+    from which source columns actually have rates — not two parallel ladders
+    and not a blind first/last heuristic.
     """
     valid_labels = [label for label in bracket_labels if parse_range_upper(label) is not None]
     if not valid_labels:
@@ -335,17 +357,39 @@ def build_combined_weight_bracket_specs(
     has_fixed = "fixed" in rate_kinds
     has_per100 = "per100" in rate_kinds
 
-    if has_fixed and has_per100:
+    if has_fixed and has_per100 and df is not None and rate_columns_list is not None:
+        fixed_columns = [
+            column.column_name
+            for column in rate_columns_list
+            if column.rate_kind == "fixed"
+        ]
+        per100_columns = [
+            column.column_name
+            for column in rate_columns_list
+            if column.rate_kind == "per100"
+        ]
         specs: list[CostColumnSpec] = []
-        last_index = len(valid_labels) - 1
-        for index, label in enumerate(valid_labels):
+        for label in valid_labels:
             upper = parse_range_upper(label)
             if upper is None:
                 continue
-            if index == 0 or index == last_index:
+            has_fixed_value = bracket_has_rate_kind_value(
+                df,
+                weight_bracket_label=label,
+                source_columns=fixed_columns,
+            )
+            has_per100_value = bracket_has_rate_kind_value(
+                df,
+                weight_bracket_label=label,
+                source_columns=per100_columns,
+            )
+            if has_fixed_value:
                 rate_unit = "Flat"
-            else:
+            elif has_per100_value:
                 rate_unit = "p/100 units"
+            else:
+                # No rate in either source — skip empty brackets.
+                continue
             specs.append(
                 CostColumnSpec(
                     f"<={upper}",
@@ -721,7 +765,12 @@ def rows_from_weight_bracket_sheet(df: pd.DataFrame) -> tuple[list[MatrixRow], l
         title = additional_transport_cost_title(df)
     else:
         title = combined_transport_cost_title(dest_codes, origin_code, rate_kinds)
-    specs = build_combined_weight_bracket_specs(bracket_labels, rate_kinds)
+    specs = build_combined_weight_bracket_specs(
+        bracket_labels,
+        rate_kinds,
+        df=df,
+        rate_columns_list=all_rate_columns,
+    )
     cost_config = transport_cost_config(df, returns=False)
 
     block = CostBlock(
@@ -880,17 +929,24 @@ def collapse_zero_bracket_columns(
     block: CostBlock,
     matrix_rows: list[MatrixRow],
 ) -> CostBlock:
-    """Keep only the last <= bracket in each consecutive all-zero run."""
+    """Collapse consecutive all-zero <= brackets.
+
+    - Leading / trailing all-zero runs are dropped (no pointless 0 columns).
+    - A zero run between priced brackets keeps only the last threshold.
+    """
     if is_return_cost_block(block):
         return block
 
     collapsed: list[CostColumnSpec] = []
     zero_run: list[CostColumnSpec] = []
 
-    def flush_zero_run() -> None:
-        if zero_run:
+    def flush_zero_run(*, trailing: bool = False) -> None:
+        if not zero_run:
+            return
+        # Drop leading zeros and trailing zeros; keep only mid-run threshold.
+        if collapsed and not trailing:
             collapsed.append(zero_run[-1])
-            zero_run.clear()
+        zero_run.clear()
 
     for spec in block.columns:
         if not is_collapsible_weight_bracket(spec):
@@ -904,7 +960,7 @@ def collapse_zero_bracket_columns(
         else:
             zero_run.append(spec)
 
-    flush_zero_run()
+    flush_zero_run(trailing=True)
     return CostBlock(
         title=block.title,
         apply_if=block.apply_if,
