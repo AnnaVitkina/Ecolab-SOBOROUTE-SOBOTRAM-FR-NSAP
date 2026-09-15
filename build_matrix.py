@@ -323,24 +323,43 @@ def build_combined_weight_bracket_specs(
     bracket_labels: list[str],
     rate_kinds: set[str],
 ) -> list[CostColumnSpec]:
-    specs: list[CostColumnSpec] = []
-    seen: set[tuple[str, str]] = set()
-    kinds_to_build: list[str] = []
-    if "fixed" in rate_kinds:
-        kinds_to_build.append("fixed")
-    if "per100" in rate_kinds:
-        kinds_to_build.append("per100")
-    if not kinds_to_build:
-        kinds_to_build.append("default")
+    """Build one weight-bracket ladder.
 
-    for rate_kind in kinds_to_build:
-        for spec in build_weight_bracket_specs(bracket_labels, rate_kind=rate_kind):
-            key = (spec.bracket_label, spec.rate_unit)
-            if key in seen:
+    When both fixed and per-100 rates exist, use Flat on the first and last
+    brackets and p/100 units on the middle brackets — not two parallel ladders.
+    """
+    valid_labels = [label for label in bracket_labels if parse_range_upper(label) is not None]
+    if not valid_labels:
+        return []
+
+    has_fixed = "fixed" in rate_kinds
+    has_per100 = "per100" in rate_kinds
+
+    if has_fixed and has_per100:
+        specs: list[CostColumnSpec] = []
+        last_index = len(valid_labels) - 1
+        for index, label in enumerate(valid_labels):
+            upper = parse_range_upper(label)
+            if upper is None:
                 continue
-            seen.add(key)
-            specs.append(spec)
-    return specs
+            if index == 0 or index == last_index:
+                rate_unit = "Flat"
+            else:
+                rate_unit = "p/100 units"
+            specs.append(
+                CostColumnSpec(
+                    f"<={upper}",
+                    rate_unit,
+                    weight_bracket_label=label,
+                )
+            )
+        return specs
+
+    if has_fixed:
+        return build_weight_bracket_specs(valid_labels, rate_kind="fixed")
+    if has_per100:
+        return build_weight_bracket_specs(valid_labels, rate_kind="per100")
+    return build_weight_bracket_specs(valid_labels, rate_kind="default")
 
 
 def source_column_for_row(
